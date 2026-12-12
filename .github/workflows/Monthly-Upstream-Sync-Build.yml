@@ -1,0 +1,76 @@
+name: Monthly upstream sync and Panther-X2 build
+
+on:
+  schedule:
+    # 09:00 China Standard Time on the first day of each month (01:00 UTC).
+    - cron: '0 1 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: monthly-upstream-sync-build
+  cancel-in-progress: false
+
+jobs:
+  sync-and-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out main with full history
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream and run the two build workflows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Configure the GH_TOKEN repository secret}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/Kwonelee/iStoreOS-Actions.git
+          git fetch upstream main
+          git merge --no-edit upstream/main
+          git push origin HEAD:main
+
+          dispatch_and_wait() {
+            local workflow="$1"
+            local inputs="$2"
+            local run_id result deadline
+            run_id="$(jq -nc --argjson inputs "$inputs" '{ref: "main", inputs: $inputs}' |
+              gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/dispatches" \
+                -H 'X-GitHub-Api-Version: 2026-03-10' --input - --jq '.workflow_run_id')"
+            if [[ ! "$run_id" =~ ^[0-9]+$ ]]; then
+              echo "GitHub did not return a run ID for $workflow" >&2
+              return 1
+            fi
+            echo "Started $workflow (run $run_id)"
+
+            deadline=$((SECONDS + 5400))
+            while (( SECONDS < deadline )); do
+              result="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" \
+                --jq 'if .status == "completed" then .conclusion else .status end')"
+              case "$result" in
+                success) return 0 ;;
+                queued|in_progress|requested|waiting|pending) ;;
+                *)
+                  echo "$workflow finished with status: $result" >&2
+                  return 1
+                  ;;
+              esac
+              sleep 15
+            done
+
+            echo "Timed out waiting for $workflow (run $run_id)" >&2
+            return 1
+          }
+
+          dispatch_and_wait St1_Build-Rootfs-release.yml \
+            '{"ipaddr":"192.168.31.10","gateway":"192.168.31.1"}'
+
+          dispatch_and_wait St2_Build-iStoreOS-using-ib.yml \
+            '{"openwrt_board":"panther-x2"}'
